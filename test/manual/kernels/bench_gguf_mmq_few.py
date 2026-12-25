@@ -17,7 +17,11 @@ import gguf
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.gemm.gguf_mmq_few import FORMATS, gguf_mmq_few
+from sglang.kernels.ops.gemm.gguf_mmq_few import (
+    FORMATS,
+    can_use_gguf_mmq_few,
+    gguf_mmq_few,
+)
 from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
 from sglang.test.kernels.gguf import packed_weight
 
@@ -78,6 +82,11 @@ def measure(q, n, k, ops, stream, seed):
                 [r[:m] for r in refs],
                 stream,
             )
+        uses_few = ops["new"] is gguf_mmq_few or can_use_gguf_mmq_few(x, weights[0], q)
+        expected = gguf_mmq_few if uses_few else ops["base"]
+        torch.testing.assert_close(
+            ops["new"](x, weights[0], q), expected(x, weights[0], q), atol=0, rtol=0
+        )
         rng = random.Random(seed + m)
         times = {name: [] for name in ops}
         for i in range(11):
@@ -98,6 +107,7 @@ def measure(q, n, k, ops, stream, seed):
         ratios = [a / b for a, b in zip(times["base"], times["new"])]
         yield dict(
             q=q.name,
+            uses_few=uses_few,
             n=n,
             k=k,
             m=m,

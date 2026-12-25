@@ -1,6 +1,7 @@
 """Check GGUF decode, Q8_1 offsets and partial MMA tiles against independent FP32 math."""
 
 import unittest
+from unittest.mock import patch
 
 import gguf
 import torch
@@ -18,6 +19,25 @@ register_cuda_ci(est_time=100, stage="base-b-kernel-unit", runner_config="1-gpu-
     torch.cuda.is_available() and current_arch().is_sm(9, 0), "SM90 required"
 )
 class TestGGUFMMQFew(unittest.TestCase):
+    @torch.inference_mode()
+    def test_dispatch(self):
+        """Use MMQ-Few for eligible inputs and preserve the stock paths outside the window."""
+        from sglang.srt.layers.quantization import gguf as runtime
+
+        weight = torch.from_numpy(packed_weight(Q.Q4_K, 1024, 2048, 11)).cuda()
+        x = torch.randn(25, 2048, device="cuda", dtype=torch.bfloat16)
+        with patch.object(runtime, "gguf_mmq_few", wraps=gguf_mmq_few) as few:
+            y = runtime.fused_mul_mat_gguf(x[:8], weight, Q.Q4_K)
+            few.assert_called_once()
+            torch.testing.assert_close(
+                y, gguf_mmq_few(x[:8], weight, Q.Q4_K), atol=0, rtol=0
+            )
+            for a in (x[:0], x[:1], x, x[:8].half()):
+                result = runtime.fused_mul_mat_gguf(a, weight, Q.Q4_K)
+                self.assertEqual(result.shape, (len(a), 1024))
+                self.assertEqual(result.dtype, a.dtype)
+            few.assert_called_once()
+
     @torch.inference_mode()
     def test_projection(self):
         generator = torch.Generator().manual_seed(31533)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from gguf import GGML_QUANT_SIZES
 from gguf import GGMLQuantizationType as Q
 
 from sglang.kernels.arch import current_arch
@@ -15,6 +16,39 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 FORMATS = (Q.Q8_0, Q.Q3_K, Q.Q4_K, Q.Q5_K, Q.Q6_K, Q.IQ3_S, Q.IQ4_NL, Q.IQ4_XS)
+
+
+def can_use_gguf_mmq_few(
+    x: torch.Tensor, weight: torch.Tensor, quant_type: int
+) -> bool:
+    """Keep the original dispatcher for untested devices and small output widths."""
+    if not (
+        x.ndim == weight.ndim == 2
+        and 2 <= x.shape[0] <= 24
+        and x.dtype == torch.bfloat16
+        and quant_type in FORMATS
+        # MMVQ wins for two-row IQ3_S projections at small output widths.
+        and (quant_type != Q.IQ3_S or x.shape[0] >= 3)
+        and 1024 <= weight.shape[0] <= 2**31 - 33
+        and 2048 <= x.shape[1] <= 65535 * 512
+        and x.shape[1] % 512 == 0
+        and weight.dtype == torch.uint8
+        and x.is_cuda
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and current_arch().is_sm(9, 0)
+        and x.get_device() == torch.cuda.current_device()
+    ):
+        return False
+    # cp.async rounds each end of a stage to a 16-byte boundary.
+    block, size = GGML_QUANT_SIZES[quant_type]
+    return (
+        weight.shape[1] == x.shape[1] // block * size
+        and weight.numel() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    )
 
 
 @cache_once
@@ -42,6 +76,8 @@ def gguf_mmq_few(
     x: torch.Tensor, weight: torch.Tensor, quant_type: int
 ) -> torch.Tensor:
     """Multiply 2–24 contiguous BF16 rows by packed uint8 GGUF weights on SM90."""
+    if not current_arch().is_sm(9, 0):
+        raise RuntimeError("GGUF MMQ-Few requires SM90")
     m, k = x.shape
     n = weight.shape[0]
     groups = (m + 7) // 8
