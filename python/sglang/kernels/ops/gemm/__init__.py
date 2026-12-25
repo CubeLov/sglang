@@ -359,6 +359,7 @@ register_op(
     spec.CUDA_ONLY,
     module="flashinfer_bmm_fp8",
 )
+register_op("gemm.gguf_mmq_few", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("gemm.dsv3_fused_a_gemm", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "gemm.dsv3_fused_a_gemm_fp8",
